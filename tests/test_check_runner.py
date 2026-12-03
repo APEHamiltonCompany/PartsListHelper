@@ -115,6 +115,57 @@ def test_run_check_raises_on_invalid_cpr(tmp_path):
         check_runner.run_check(folder, path, _make_so(tmp_path / "so.xlsx"))
 
 
+def test_run_check_writes_custom_parts_to_the_note(tmp_path):
+    folder = tmp_path / "SO-123456"
+    folder.mkdir()
+    note = folder / "SO-123456.md"
+    note.write_text(
+        "---\nproject_no: '0207852'\nso: [SO-123456]\n---\nbody\n", encoding="utf-8"
+    )
+    cpr = _make_cpr(
+        tmp_path / "cpr.docx",
+        rows=[
+            ["2", "Adapter", "APE-48502-001", "0207852-001", "10.5"],
+            ["1", "Clamp", "APE-200", "SK-200", "4.25"],
+        ],
+    )
+    so = _make_so(
+        tmp_path / "so.xlsx",
+        rows=[["0207852-001", "Adapter", 2, 10.5], ["SK-200", "Clamp", 1, 4.25]],
+    )
+    result = check_runner.run_check(folder, cpr, so, written_by="test", app_version="0.1.0")
+    sync = result["note_sync"]
+    assert sync["note"] == str(note)
+    assert sync["added"] == 1
+    assert sync["written"] is True
+    parts = pc.read_note_custom_parts(note)
+    assert [part["part_number"] for part in parts] == ["0207852-001"]
+    assert parts[0]["qty"] == 2
+    assert parts[0]["so_status"] == "Match"
+    assert check_runner.note_sync_message(sync) == "1 custom part(s) added to the project note"
+    again = check_runner.run_check(folder, cpr, so, written_by="test", app_version="0.1.0")
+    assert again["note_sync"]["written"] is False
+    assert check_runner.note_sync_message(again["note_sync"]) == "project note already up to date"
+
+
+def test_run_check_without_a_note_reports_none(tmp_path):
+    folder = tmp_path / "SO-123456"
+    folder.mkdir()
+    result = check_runner.run_check(
+        folder,
+        _make_cpr(tmp_path / "cpr.docx"),
+        _make_so(tmp_path / "so.xlsx"),
+        written_by="test",
+    )
+    assert result["note_sync"] == {
+        "note": "",
+        "added": 0,
+        "filled": 0,
+        "written": False,
+    }
+    assert check_runner.note_sync_message(result["note_sync"]) == "no project note found"
+
+
 @pytest.mark.skipif(
     not (WIRE_DIAGRAM_REPO / "app" / "so_cpr_check").is_dir(),
     reason="WireDiagram repo not available",

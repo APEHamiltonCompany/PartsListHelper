@@ -27,6 +27,8 @@ SOURCES_DIRNAME = "sources"
 FILE_ATTRIBUTE_HIDDEN = 0x2
 PROJECT_FOLDER_RE = re.compile(r"\b(SO|QTE)[-_ ]?\d{5,}", re.IGNORECASE)
 FRONTMATTER_KEYS = ("so", "project_no", "customer")
+CUSTOM_PARTS_KEY = "custom_parts"
+NOTE_PART_FIELDS = ("part_number", "ape_id", "name", "qty", "so_status")
 CHUNK_SIZE = 1024 * 1024
 
 
@@ -266,6 +268,290 @@ def _unquote(value: str) -> str:
     return text
 
 
+def _note_scalar(text: str) -> Any:
+    raw = text.strip()
+    if not raw:
+        return ""
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        inner = raw[1:-1]
+        return inner.replace("''", "'") if raw[0] == "'" else inner
+    if re.fullmatch(r"[+-]?\d+", raw):
+        return int(raw)
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)", raw):
+        try:
+            return float(raw)
+        except ValueError:
+            return raw
+    return raw
+
+
+def _note_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _note_entry_field(entry: dict, text: str) -> None:
+    if ":" not in text:
+        return
+    key, _, value = text.partition(":")
+    key = key.strip()
+    if not key:
+        return
+    entry[key] = _note_scalar(value)
+
+
+def is_custom_part_number(value: Any) -> bool:
+    return normalize_pn(value).startswith("020")
+
+
+def _note_qty(value: Any) -> Any:
+    if value in (None, ""):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    return int(number) if number.is_integer() else number
+
+
+def _note_so_status(rows: list, sk_pn: str) -> str:
+    target = normalize_pn(sk_pn)
+    if not target:
+        return ""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if normalize_pn(row.get("cpr_sk_pn", "")) == target:
+            return str(row.get("status") or "")
+    return ""
+
+
+def custom_parts_from_check(so_cpr: dict) -> list[dict]:
+    data = so_cpr if isinstance(so_cpr, dict) else {}
+    rows = ((data.get("check") or {}).get("rows")) or []
+    parts: list[dict] = []
+    seen: set[str] = set()
+    for cpr in data.get("cpr_parts") or []:
+        if not isinstance(cpr, dict):
+            continue
+        sk_pn = str(cpr.get("sk_pn") or "").strip()
+        if not is_custom_part_number(sk_pn):
+            continue
+        key = normalize_pn(sk_pn)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {
+            "part_number": sk_pn,
+            "ape_id": str(cpr.get("sharepoint_id") or "").strip(),
+            "name": str(cpr.get("part_name") or "").strip(),
+            "qty": _note_qty(cpr.get("quantity")),
+            "so_status": _note_so_status(rows, sk_pn),
+        }
+        parts.append(
+            {name: entry[name] for name in NOTE_PART_FIELDS if entry[name] not in (None, "")}
+        )
+    return parts
+
+
+def parse_custom_parts(frontmatter_lines: list[str]) -> list[dict]:
+    lines = list(frontmatter_lines or [])
+    start = None
+    for index, line in enumerate(lines):
+        if line[:1].isspace():
+            continue
+        if line.strip().startswith(CUSTOM_PARTS_KEY + ":"):
+            start = index
+            break
+    if start is None:
+        return []
+    inline = lines[start].strip()[len(CUSTOM_PARTS_KEY) + 1:].strip()
+    if inline and inline != "[]":
+        return []
+    parts: list[dict] = []
+    current: dict | None = None
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped in ("---", "..."):
+            break
+        indented = line[:1].isspace()
+        if stripped == "-" or stripped.startswith("- "):
+            current = {}
+            parts.append(current)
+            rest = stripped[1:].strip()
+            if rest:
+                _note_entry_field(current, rest)
+            continue
+        if not indented:
+            break
+        if current is None:
+            continue
+        _note_entry_field(current, stripped)
+    return [part for part in parts if part]
+
+
+def read_note_custom_parts(note_path: str | os.PathLike[str]) -> list[dict]:
+    path = Path(note_path)
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    front: list[str] = []
+    for line in lines[1:]:
+        if line.strip() in ("---", "..."):
+            break
+        front.append(line)
+    return parse_custom_parts(front)
+
+
+def _note_block(parts: list[dict]) -> list[str]:
+    lines = [CUSTOM_PARTS_KEY + ":"]
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        number = str(part.get("part_number") or "").strip()
+        if not number:
+            continue
+        names = [name for name in NOTE_PART_FIELDS if name in part]
+        names += [name for name in part if name not in NOTE_PART_FIELDS]
+        first = True
+        for name in names:
+            value = part.get(name)
+            if name == "part_number":
+                value = number
+            elif value in (None, ""):
+                continue
+            prefix = "- " if first else "  "
+            lines.append(f"{prefix}{name}: {_note_text(value)}")
+            first = False
+    return lines
+
+
+def write_note_custom_parts(note_path: str | os.PathLike[str], parts: list[dict]) -> bool:
+    target = Path(note_path)
+    try:
+        raw = target.read_bytes()
+    except OSError:
+        return False
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig" if bom else "utf-8", errors="replace")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return False
+    close = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() in ("---", "..."):
+            close = index
+            break
+    if close is None:
+        return False
+    block = _note_block(parts)
+    start = None
+    for index in range(1, close):
+        line = lines[index]
+        if line[:1].isspace():
+            continue
+        if line.strip().startswith(CUSTOM_PARTS_KEY + ":"):
+            start = index
+            break
+    if start is None:
+        new_lines = lines[:close] + block + lines[close:]
+    else:
+        end = start + 1
+        while end < close:
+            line = lines[end]
+            stripped = line.strip()
+            if not stripped:
+                break
+            if not line[:1].isspace() and not (stripped == "-" or stripped.startswith("- ")):
+                break
+            end += 1
+        new_lines = lines[:start] + block + lines[end:]
+    updated = newline.join(new_lines)
+    if updated == text:
+        return False
+    payload = updated.encode("utf-8")
+    if bom:
+        payload = b"\xef\xbb\xbf" + payload
+    tmp = target.with_name(target.name + ".tmp")
+    with tmp.open("wb") as handle:
+        handle.write(payload)
+    os.replace(tmp, target)
+    return True
+
+
+def merge_custom_parts(
+    existing: list[dict], incoming: list[dict]
+) -> tuple[list[dict], int, int]:
+    merged = [dict(entry) for entry in existing or [] if isinstance(entry, dict)]
+    index: dict[str, dict] = {}
+    for entry in merged:
+        key = normalize_pn(entry.get("part_number", ""))
+        if key and key not in index:
+            index[key] = entry
+    added = 0
+    filled = 0
+    for part in incoming or []:
+        if not isinstance(part, dict):
+            continue
+        key = normalize_pn(part.get("part_number", ""))
+        if not key:
+            continue
+        target = index.get(key)
+        if target is None:
+            entry = dict(part)
+            merged.append(entry)
+            index[key] = entry
+            added += 1
+            continue
+        for name, value in part.items():
+            if name == "part_number" or value in (None, ""):
+                continue
+            if target.get(name) in (None, ""):
+                target[name] = value
+                filled += 1
+    return merged, added, filled
+
+
+def find_note(folder: str | os.PathLike[str], project: dict | None = None) -> Path | None:
+    recorded = str((project or {}).get("note_path") or "").strip()
+    if recorded:
+        candidate = Path(recorded)
+        if candidate.is_file():
+            return candidate
+    try:
+        notes = sorted(Path(folder).glob("*.md"))
+    except OSError:
+        return None
+    for note in notes:
+        data = read_note_frontmatter(note)
+        if any(key in data for key in FRONTMATTER_KEYS):
+            return note
+    return None
+
+
+def sync_custom_parts_to_note(
+    folder: str | os.PathLike[str], so_cpr: dict, project: dict | None = None
+) -> dict:
+    note = find_note(folder, project)
+    if note is None:
+        return {"note": "", "added": 0, "filled": 0, "written": False}
+    merged, added, filled = merge_custom_parts(
+        read_note_custom_parts(note), custom_parts_from_check(so_cpr)
+    )
+    written = write_note_custom_parts(note, merged)
+    return {"note": str(note), "added": added, "filled": filled, "written": written}
+
+
 def read_note_frontmatter(note_path: str | os.PathLike[str]) -> dict:
     path = Path(note_path)
     try:
@@ -275,12 +561,15 @@ def read_note_frontmatter(note_path: str | os.PathLike[str]) -> dict:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
+    front: list[str] = []
+    for line in lines[1:]:
+        if line.strip() in ("---", "..."):
+            break
+        front.append(line)
     result: dict[str, Any] = {}
     current: str | None = None
-    for line in lines[1:]:
+    for line in front:
         stripped = line.strip()
-        if stripped in ("---", "..."):
-            break
         if not stripped or stripped.startswith("#"):
             continue
         if stripped == "-" or stripped.startswith("- "):
@@ -294,6 +583,8 @@ def read_note_frontmatter(note_path: str | os.PathLike[str]) -> dict:
         value = value.strip()
         if not key:
             continue
+        if line[:1].isspace():
+            continue
         if not value:
             result[key] = []
             current = key
@@ -304,6 +595,8 @@ def read_note_frontmatter(note_path: str | os.PathLike[str]) -> dict:
             result[key] = [_unquote(item.strip()) for item in inner.split(",") if item.strip()] if inner else []
         else:
             result[key] = _unquote(value)
+    if CUSTOM_PARTS_KEY in result:
+        result[CUSTOM_PARTS_KEY] = parse_custom_parts(front)
     return result
 
 
@@ -341,7 +634,7 @@ def find_project_folder(start_path: str | os.PathLike[str], max_up: int = 6) -> 
     return None
 
 
-def _prefill_fields(cpr: dict, so_match: dict) -> dict:
+def _prefill_fields(cpr: dict, so_match: dict, source: str = "cpr") -> dict:
     fields: dict[str, dict] = {}
     for name, value in (
         ("part_name", cpr.get("part_name")),
@@ -352,7 +645,7 @@ def _prefill_fields(cpr: dict, so_match: dict) -> dict:
     ):
         if value in (None, ""):
             continue
-        fields[name] = {"value": value, "source": "cpr", "locked_by_user": False}
+        fields[name] = {"value": value, "source": source, "locked_by_user": False}
     for name, value in (
         ("so_product_number", so_match.get("so_product_number")),
         ("so_product_name", so_match.get("so_product_name")),
@@ -396,7 +689,27 @@ def _so_match(rows: list, lines_by_number: dict, sk_pn: str, part_name: str) -> 
     return so_match
 
 
-def merge_parts(parts_doc: dict | None, so_cpr: dict) -> dict:
+def parts_from_note(custom_parts: list[dict]) -> list[dict]:
+    parts: list[dict] = []
+    for entry in custom_parts or []:
+        if not isinstance(entry, dict):
+            continue
+        number = str(entry.get("part_number") or "").strip()
+        if not number:
+            continue
+        parts.append(
+            {
+                "sk_pn": number,
+                "sharepoint_id": str(entry.get("ape_id") or ""),
+                "part_name": str(entry.get("name") or ""),
+                "quantity": entry.get("qty"),
+                "price": None,
+            }
+        )
+    return parts
+
+
+def merge_parts(parts_doc: dict | None, so_cpr: dict, note_parts: list[dict] | None = None) -> dict:
     doc = parts_doc if isinstance(parts_doc, dict) else {}
     existing: dict[str, dict] = {}
     for part in doc.get("parts") or []:
@@ -409,9 +722,31 @@ def merge_parts(parts_doc: dict | None, so_cpr: dict) -> dict:
         number = normalize_pn(line.get("product_number", ""))
         if number and number not in lines_by_number:
             lines_by_number[number] = line
+    sources: list[tuple[dict, str]] = []
+    if note_parts is None:
+        sources = [(cpr, "cpr") for cpr in so_cpr.get("cpr_parts") or []]
+    else:
+        note_keys: set[str] = set()
+        for cpr in parts_from_note(note_parts):
+            key = part_key(
+                str(cpr.get("sk_pn") or ""),
+                str(cpr.get("sharepoint_id") or ""),
+                str(cpr.get("part_name") or ""),
+            )
+            note_keys.add(key)
+            sources.append((cpr, "note"))
+        for cpr in so_cpr.get("cpr_parts") or []:
+            key = part_key(
+                str(cpr.get("sk_pn") or ""),
+                str(cpr.get("sharepoint_id") or ""),
+                str(cpr.get("part_name") or ""),
+            )
+            if key and key in note_keys:
+                continue
+            sources.append((cpr, "cpr"))
     parts: list[dict] = []
     seen: set[str] = set()
-    for cpr in so_cpr.get("cpr_parts") or []:
+    for cpr, source in sources:
         sk_pn = str(cpr.get("sk_pn") or "")
         sharepoint_id = str(cpr.get("sharepoint_id") or "")
         part_name = str(cpr.get("part_name") or "")
@@ -438,7 +773,7 @@ def merge_parts(parts_doc: dict | None, so_cpr: dict) -> dict:
             part = {
                 "part_key": key,
                 "origin": origin,
-                "fields": _prefill_fields(origin_cpr, so_match),
+                "fields": _prefill_fields(origin_cpr, so_match, source),
                 "files": [],
                 "status": "new",
                 "sharepoint": {},

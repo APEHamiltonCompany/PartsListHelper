@@ -92,6 +92,22 @@ def validate_so(path: str | Path) -> list[str]:
     return []
 
 
+def note_sync_message(result: dict) -> str:
+    result = result or {}
+    if result.get("warning"):
+        return f"could not update project note: {result['warning']}"
+    if not result.get("note"):
+        return "no project note found"
+    added = int(result.get("added") or 0)
+    filled = int(result.get("filled") or 0)
+    pieces: list[str] = []
+    if added:
+        pieces.append(f"{added} custom part(s) added to the project note")
+    if filled:
+        pieces.append(f"{filled} field(s) filled in the project note")
+    return "; ".join(pieces) or "project note already up to date"
+
+
 def run_check(
     project_folder: str | Path,
     cpr_path: str | Path,
@@ -123,6 +139,18 @@ def run_check(
         "outputs": {},
     }
     project_context.save_so_cpr(project_folder, so_cpr, written_by, app_version)
+    try:
+        so_cpr["note_sync"] = project_context.sync_custom_parts_to_note(
+            project_folder, so_cpr, project_context.load_project(project_folder)
+        )
+    except OSError as ex:
+        so_cpr["note_sync"] = {
+            "note": "",
+            "added": 0,
+            "filled": 0,
+            "written": False,
+            "warning": str(ex),
+        }
     parts_doc = project_context.load_parts(project_folder)
     merged = project_context.merge_parts(parts_doc, so_cpr)
     project_context.save_parts(project_folder, merged, written_by, app_version)
